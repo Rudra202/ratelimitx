@@ -21,6 +21,9 @@ class SlidingWindow(Algorithm):
         return deque()
 
     def hit(self, state: deque[float], now: float) -> RateLimitResult:
+        if state:
+            # A clock that steps backwards frees no quota and keeps order.
+            now = max(now, state[-1] - self.window)
         while state and state[0] <= now:
             state.popleft()
 
@@ -29,7 +32,8 @@ class SlidingWindow(Algorithm):
             state.append(now + self.window)
 
         # Rounding hides float noise such as 60.00000000001.
-        reset_after = round(state[0] - now, 6)
+        # A wait is never reported as zero.
+        reset_after = max(round(state[0] - now, 6), 0.000001)
         return RateLimitResult(
             allowed=allowed,
             limit=self.requests,

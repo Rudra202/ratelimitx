@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import ipaddress
 import logging
 import math
+import time
 from collections.abc import Awaitable, Callable, Iterable
 
 try:
@@ -27,6 +29,8 @@ from ratelimitx.limiter import AsyncRateLimiter, RateLimiter
 from ratelimitx.types import RateLimitResult
 
 _log = logging.getLogger("ratelimitx")
+
+_HASH_KEYS_OVER = 256
 
 KeyFunc = Callable[[Request], "str | Awaitable[str]"]
 """Returns the rate-limit key for a request. May be sync or async."""
@@ -92,6 +96,15 @@ class RateLimitMiddleware:
             )
         except (TypeError, ValueError) as exc:
             raise ConfigurationError(f"invalid trusted proxy: {exc}") from exc
+        for network in self.trusted_proxies:
+            if network.prefixlen == 0:
+                raise ConfigurationError(
+                    f"trusting {network} lets every client choose its own key"
+                )
+            if getattr(network.network_address, "ipv4_mapped", None):
+                raise ConfigurationError(
+                    f"use the plain IPv4 form instead of {network}"
+                )
 
         if key_func is not None and self.trusted_proxies:
             raise ConfigurationError(
@@ -99,6 +112,7 @@ class RateLimitMiddleware:
                 "do not combine it with key_func"
             )
         self.key_func: KeyFunc = key_func or self._client_ip
+        self._next_log = 0.0
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or self._is_excluded(scope):
@@ -111,10 +125,14 @@ class RateLimitMiddleware:
         if not isinstance(key, str):
             raise TypeError(f"key_func must return a str, got {type(key).__name__}")
 
+        if len(key) > _HASH_KEYS_OVER:
+            digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
+            key = f"sha256:{digest}"
+
         try:
             result = await self._hit(key)
-        except BackendError:
-            _log.exception("rate-limit backend failed")
+        except BackendError as exc:
+            self._log_failure(exc)
             await _unavailable()(scope, receive, send)
             return
 
@@ -142,6 +160,13 @@ class RateLimitMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+    def _log_failure(self, error: BackendError) -> None:
+        # Once per interval, without the backend's text: it may hold addresses.
+        now = time.monotonic()
+        if now >= self._next_log:
+            self._next_log = now + 10.0
+            _log.error("rate-limit backend failed: %s", type(error).__name__)
 
     async def _hit(self, key: str) -> RateLimitResult:
         limiter = self.limiter

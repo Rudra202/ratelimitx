@@ -1,0 +1,70 @@
+# Security and reliability review
+
+Reviewed 2026-12-24: `src/` as merged at `82f26a5`. Python 3.13, Windows.
+
+**Not yet reviewed:** `backends/redis.py` and its Lua scripts (not integrated at
+that commit).
+
+With `trusted_proxies` set correctly, no way was found to bypass a limit by
+forging headers. The evidence column describes the code before the fix. Regression tests are in
+`tests/security/test_findings.py`.
+
+## Findings
+
+| ID | Priority | Finding | Evidence | Status |
+|---|---|---|---|---|
+| SEC-01 | High | No cap on tracked keys (`backends/memory.py`). The default key is the full IP address, so a caller holding an IPv6 prefix gets a fresh quota per address and grows memory: about 877 bytes per key measured (sliding window, one hit). | test | Fixed: LRU cap, 65,536 keys per limit (`max_keys`) |
+| SEC-02 | Medium | Keys have no length or type limit (`limiter.py` `hit`). A `key_func` returning a header value lets clients store large strings. | test | Fixed: 1,024-character limit; middleware hashes long keys |
+| SEC-03 | Medium | `trusted_proxies=["0.0.0.0/0"]` or `["::/0"]` is accepted silently; every client can then choose its own key with `X-Forwarded-For`. | test | Fixed: prefix length 0 rejected |
+| SEC-04 | Medium | The sweep visits every key under the one lock, on the event loop for the in-memory backend. One `hit` after expiry took 6 ms at 10,000 keys, 78 ms at 100,000 and 947 ms at 500,000 (single run, one machine). Worsens SEC-01. | `backends/memory.py`, sweep in `hit` | Fixed: incremental reclaim, at most 128 keys per limit per call |
+| SEC-05 | Low | If the clock steps back, sliding-window expiries are stored out of order and `is_idle` reads only the last, so a sweep can drop live hits. The other algorithms clamp. The default `time.monotonic` is unaffected. | test | Fixed: time clamped per key |
+| SEC-06 | Low | A NaN clock reading blocks a sliding-window key permanently; other algorithms raise a bare `ValueError`, bypassing the error policy. Custom clocks only. | test (sliding window) | Fixed: non-finite readings ignored |
+| SEC-07 | Low | Sliding window rounds the wait to 6 decimals, so a rejection can report `retry_after == 0`. The middleware still sends at least 1. | test | Fixed |
+| SEC-08 | Low | An IPv4-mapped network in `trusted_proxies` never matches, because peers are converted to IPv4 first. All users then share the proxy's quota. | test | Fixed: rejected at startup |
+| SEC-09 | Low | A group of states is swept only when its own configuration is hit, so an unused limiter on a shared backend keeps its keys. | test | Fixed |
+| SEC-10 | Low | `observer` is not validated; a wrong object logs a traceback on every request. | test | Fixed |
+| SEC-11 | Low | `MemoryBackend(clock=123)` is accepted and fails at the first request. | test | Fixed |
+| SEC-12 | Low | With `on_backend_error="allow"` or `"deny"`, every request in an outage logs a warning. With `"raise"`, the middleware logs a full traceback per request, including the backend's error text. | test (warning); `integrations/fastapi.py` `_log.exception` | Fixed: one log line per 10 s, no backend text |
+
+## Residual risks after the fixes
+
+- A caller with many addresses (for example an IPv6 prefix) still gets a quota
+  per address, and can push other keys out of the LRU cap, resetting them.
+  Key IPv6 clients by prefix with `key_func`, or filter upstream.
+- Redis keys are not capped: they expire with their window. Size Redis memory
+  and its eviction policy for your traffic.
+- The fixes were made by the lead session and checked by the tests above, not
+  re-reviewed by the original reviewer unless noted below.
+
+## No finding
+
+- **`X-Forwarded-For`:** ignored unless the peer is trusted, read right to
+  left, malformed entries stop the walk (`tests/integration/test_fastapi.py`).
+  Uvicorn's own `--proxy-headers` can still rewrite the peer first; see README.
+- **Failure policy:** defaults to closed (503); `"allow"` must be chosen.
+- **Client keys** do not appear in the library's log messages, exceptions or
+  metric labels. A backend's own error text is outside this check (SEC-12).
+- **Thread and async safety** of the in-memory backend: one lock covers clock
+  read, sweep and update. No race found (`test_controls.py`, a stress test, not
+  a proof).
+
+## Behaviour to be aware of
+
+- WebSocket traffic is not limited.
+- Limits are per process.
+- Limiters with identical settings on one backend share quota.
+
+## Dependency check
+
+`pip-audit 2.10.1`, `python -m pip_audit --skip-editable --desc off`, exit 0:
+
+```text
+No known vulnerabilities found
+Name       Skip Reason
+---------- -------------------------------
+ratelimitx distribution marked as editable
+```
+
+This covers only the versions installed then (among them fastapi 0.168.4,
+starlette 1.11.2, redis 8.2.1, uvicorn 0.58.0). The minimum versions allowed by
+`pyproject.toml` were not audited.
