@@ -157,6 +157,7 @@ def test_exhausted_pool_fails_instead_of_growing(silent):
         backend._client.connection_pool.pool.put(held)
 
 
+@pytest.mark.filterwarnings("ignore:this Redis client retries:UserWarning")
 def test_close_leaves_a_borrowed_client_open(monkeypatch):
     client = redis.Redis()
     closed = []

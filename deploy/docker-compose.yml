@@ -48,7 +48,8 @@ services:
       - sh
       - -c
       - >-
-        mkdir /work && cd /repo && cp -r pyproject.toml README.md LICENSE src tests
-        examples benchmarks docs deploy /work/ && cd /work &&
+        mkdir /work && cd /repo &&
+        tar --exclude=./.venv --exclude=./.git --exclude=./.claude -cf - . | tar -xf - -C /work &&
+        cd /work &&
         pip install -q --root-user-action=ignore -e '.[dev]' && python --version &&
         python -m pytest -q -p no:cacheprovider
