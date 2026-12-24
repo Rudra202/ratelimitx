@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from typing import Any
 
 from ratelimitx.algorithms.base import Algorithm
 from ratelimitx.algorithms.sliding_window import SlidingWindow, SlidingWindowLog
@@ -34,10 +35,11 @@ def create_algorithm(
             raise ConfigurationError(f"burst must be a positive integer, got {burst!r}")
 
     module_name, class_name = ALGORITHMS[name]
-    cls = getattr(import_module(f"ratelimitx.algorithms.{module_name}"), class_name)
-    if name in _BUCKETS:
-        return cls(requests, window, burst=burst)
-    return cls(requests, window)
+    module = import_module(f"ratelimitx.algorithms.{module_name}")
+    cls: Any = getattr(module, class_name)
+    options = {"burst": burst} if name in _BUCKETS else {}
+    algorithm: Algorithm = cls(requests, window, **options)
+    return algorithm
 
 
 __all__ = [

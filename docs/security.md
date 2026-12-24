@@ -1,13 +1,13 @@
 # Security and reliability review
 
-Reviewed 2026-12-24: `src/` as merged at `82f26a5`. Python 3.13, Windows.
-
-**Not yet reviewed:** `backends/redis.py` and its Lua scripts (not integrated at
-that commit).
+Reviewed 2026-12-24 on Python 3.13, Windows: `src/` at `82f26a5`, then the
+fixes and `backends/redis.py` with its Lua scripts at `143078a`. No Redis server
+was available, so Redis behaviour was checked by reading the code and with
+`fakeredis`; the 79 tests that need a real server were skipped.
 
 With `trusted_proxies` set correctly, no way was found to bypass a limit by
-forging headers. The evidence column describes the code before the fix. Regression tests are in
-`tests/security/test_findings.py`.
+forging headers. For SEC-01 to 12 the evidence column describes the code before
+the fix. Tests are in `tests/security/`; open findings are strict xfails.
 
 ## Findings
 
@@ -25,6 +25,10 @@ forging headers. The evidence column describes the code before the fix. Regressi
 | SEC-10 | Low | `observer` is not validated; a wrong object logs a traceback on every request. | test | Fixed |
 | SEC-11 | Low | `MemoryBackend(clock=123)` is accepted and fails at the first request. | test | Fixed |
 | SEC-12 | Low | With `on_backend_error="allow"` or `"deny"`, every request in an outage logs a warning. With `"raise"`, the middleware logs a full traceback per request, including the backend's error text. | test (warning); `integrations/fastapi.py` `_log.exception` | Fixed: one log line per 10 s, no backend text |
+| SEC-13 | Medium | An unencoded `/`, `#` or `?` in a Redis URL password makes `from_url` raise `invalid Redis URL: Port could not be cast to integer value as '<start of password>'`, putting it in startup logs. The chained `ValueError` repeats it. | test; `backends/redis.py` `from_url` | Fixed |
+| SEC-14 | Low | An unknown URL query option is accepted by `from_url`, then raises `TypeError` on every request, bypassing `on_backend_error`. | test | Fixed: rejected by `from_url` |
+| SEC-15 | Low | An asyncio client given to `RedisBackend` (or the reverse) is accepted and fails only on use. | test | Fixed |
+| SEC-16 | Medium | A client passed to the constructor keeps redis-py's retries (10 by default in 8.2.1). With the server unreachable, one decision using `redis.Redis(port=1)` took 49.6 s, against 1.0 s via `from_url`; in the middleware this ties up worker threads. A retried check can also count twice (not reproduced). The docstring says to disable retries. | test (accepted silently); timing measured once | Fixed: `UserWarning`; `from_url` disables retries |
 
 ## Residual risks after the fixes
 
@@ -33,17 +37,30 @@ forging headers. The evidence column describes the code before the fix. Regressi
   Key IPv6 clients by prefix with `key_func`, or filter upstream.
 - Redis keys are not capped: they expire with their window. Size Redis memory
   and its eviction policy for your traffic.
-- The fixes were made by the lead session and checked by the tests above, not
-  re-reviewed by the original reviewer unless noted below.
+- The reviewer re-read the SEC-01 to 12 fixes at `143078a` and found them
+  effective. After SEC-04, one call with 500,000 keys inserted and their window
+  expired took 0.06 ms (947 ms before).
+- An observer that raises still logs a traceback on every request.
+- The middleware now logs only the backend error's type, so diagnose Redis
+  failures through the observer's `on_backend_error`.
+- A plain `redis://` URL sends keys and password unencrypted; use `rediss://`
+  across untrusted networks.
 
 ## No finding
 
 - **`X-Forwarded-For`:** ignored unless the peer is trusted, read right to
   left, malformed entries stop the walk (`tests/integration/test_fastapi.py`).
   Uvicorn's own `--proxy-headers` can still rewrite the peer first; see README.
+- **Redis scripts:** each decision is one atomic script using server time; the
+  client key is passed only as `KEYS[1]`, last in the key name, so it cannot
+  inject commands or collide with another limit. State expires. Numbers are kept
+  within exact range or capped.
+- **Redis timeouts via `from_url`:** bounded, with retries off.
 - **Failure policy:** defaults to closed (503); `"allow"` must be chosen.
 - **Client keys** do not appear in the library's log messages, exceptions or
-  metric labels. A backend's own error text is outside this check (SEC-12).
+  metric labels. A Redis
+  `BackendError` carries redis-py's text (host and port in the case tried), not
+  the client key or password.
 - **Thread and async safety** of the in-memory backend: one lock covers clock
   read, sweep and update. No race found (`test_controls.py`, a stress test, not
   a proof).
@@ -53,6 +70,7 @@ forging headers. The evidence column describes the code before the fix. Regressi
 - WebSocket traffic is not limited.
 - Limits are per process.
 - Limiters with identical settings on one backend share quota.
+- With Redis eviction under memory pressure, an evicted client's quota resets.
 
 ## Dependency check
 
@@ -65,6 +83,6 @@ Name       Skip Reason
 ratelimitx distribution marked as editable
 ```
 
-This covers only the versions installed then (among them fastapi 0.168.4,
+Re-run at `143078a` with the same result. This covers only the versions installed then (among them fastapi 0.168.4,
 starlette 1.11.2, redis 8.2.1, uvicorn 0.58.0). The minimum versions allowed by
 `pyproject.toml` were not audited.

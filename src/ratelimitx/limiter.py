@@ -9,6 +9,7 @@ from numbers import Real
 from typing import Literal
 
 from ratelimitx.algorithms import create_algorithm
+from ratelimitx.algorithms.base import Algorithm
 from ratelimitx.backends.base import AsyncBackend, Backend
 from ratelimitx.backends.memory import MemoryBackend
 from ratelimitx.exceptions import (
@@ -33,6 +34,14 @@ _LOG_INTERVAL = 10.0
 
 
 class _BaseLimiter:
+    _requests: int
+    _window: float
+    _algorithm: Algorithm
+    _backend: Backend | AsyncBackend
+    _on_backend_error: ErrorPolicy
+    _observer: Observer | None
+    _next_log: float
+
     def __init__(
         self,
         requests: int,
@@ -181,9 +190,11 @@ class RateLimiter(_BaseLimiter):
     def hit(self, key: str) -> RateLimitResult:
         """Count one request for ``key`` if allowed, and report the outcome."""
         self._check_key(key)
+        backend = self._backend
+        assert isinstance(backend, Backend)  # checked on construction
         start = time.perf_counter()
         try:
-            result = self._backend.hit(key, self._algorithm)
+            result = backend.hit(key, self._algorithm)
         except BackendError as error:
             result = self._fallback(error)
         self._notify("on_decision", result, time.perf_counter() - start)

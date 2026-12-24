@@ -11,6 +11,7 @@ allowed or denied is the limiter's ``on_backend_error`` policy.
 from __future__ import annotations
 
 import math
+import warnings
 from importlib import resources
 from numbers import Real
 from typing import Any, Self
@@ -82,6 +83,35 @@ class _Scripts:
         # surrogatepass: any str the in-memory backend accepts works here too.
         name = f"{self._prefix}:{algorithm.namespace}:{key}"
         return script, [name.encode("utf-8", "surrogatepass")], _args(algorithm)
+
+
+_BAD_URL = (
+    "invalid Redis URL or query option; percent-encode reserved characters "
+    "in the password"
+)
+
+
+def _check_options(pool: Any) -> None:
+    """Fail now, not on every request, if the URL names an unknown option."""
+    pool.connection_class(**pool.connection_kwargs)  # does not connect
+
+
+def _check_client(client: Any, wrong: tuple[type, ...]) -> None:
+    if isinstance(client, wrong):
+        raise ConfigurationError(
+            f"{type(client).__name__} is the wrong kind of client; use "
+            "RedisBackend for sync and AsyncRedisBackend for asyncio clients"
+        )
+    pool = getattr(client, "connection_pool", None)
+    retry = getattr(pool, "connection_kwargs", {}).get("retry")
+    if retry is not None and getattr(retry, "_retries", 0) != 0:
+        warnings.warn(
+            "this Redis client retries commands: an outage can stall each "
+            "request and a retried check can count twice. Pass "
+            "retry=Retry(NoBackoff(), 0), or use from_url().",
+            UserWarning,
+            stacklevel=3,
+        )
 
 
 def _args(algorithm: Algorithm) -> list[int]:
@@ -165,6 +195,7 @@ class RedisBackend(_Scripts, Backend):
     """
 
     def __init__(self, client: redis.Redis, *, prefix: str = "ratelimitx") -> None:
+        _check_client(client, (redis.asyncio.Redis,))
         super().__init__(client, prefix)
 
     @classmethod
@@ -191,8 +222,10 @@ class RedisBackend(_Scripts, Backend):
         options = _pool_options(timeout, max_connections, Retry(NoBackoff(), 0))
         try:
             pool = redis.BlockingConnectionPool.from_url(url, **options)
-        except ValueError as exc:
-            raise ConfigurationError(f"invalid Redis URL: {exc}") from exc
+            _check_options(pool)
+        except (TypeError, ValueError):
+            # `from None`: the parser's message can quote part of a password.
+            raise ConfigurationError(_BAD_URL) from None
         backend = cls(redis.Redis(connection_pool=pool), prefix=prefix)
         backend._owns_client = True
         return backend
@@ -240,6 +273,7 @@ class AsyncRedisBackend(_Scripts, AsyncBackend):
     def __init__(
         self, client: redis.asyncio.Redis, *, prefix: str = "ratelimitx"
     ) -> None:
+        _check_client(client, (redis.Redis,))
         super().__init__(client, prefix)
 
     @classmethod
@@ -255,8 +289,10 @@ class AsyncRedisBackend(_Scripts, AsyncBackend):
         options = _pool_options(timeout, max_connections, AsyncRetry(NoBackoff(), 0))
         try:
             pool = redis.asyncio.BlockingConnectionPool.from_url(url, **options)
-        except ValueError as exc:
-            raise ConfigurationError(f"invalid Redis URL: {exc}") from exc
+            _check_options(pool)
+        except (TypeError, ValueError):
+            # `from None`: the parser's message can quote part of a password.
+            raise ConfigurationError(_BAD_URL) from None
         backend = cls(redis.asyncio.Redis(connection_pool=pool), prefix=prefix)
         backend._owns_client = True
         return backend
