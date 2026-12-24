@@ -1,29 +1,48 @@
 """The code in the README and ``examples/`` actually runs.
 
-Redis snippets only build a backend (connections open on first use), so no
-server is needed.
+Redis snippets run without a server (connections open on first use). With
+``RATELIMITX_REDIS_URL`` set they are pointed at it instead.
 """
 
 import importlib.util
+import os
 import re
 import runpy
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).parents[2]
-BLOCKS = re.findall(
-    r"^```python\n(.*?)^```$",
-    (ROOT / "README.md").read_text(encoding="utf-8"),
-    re.MULTILINE | re.DOTALL,
-)
+DOCUMENTS = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+BLOCKS = [
+    pytest.param(source, id=f"{document.name}-{index}")
+    for document in DOCUMENTS
+    for index, source in enumerate(
+        re.findall(
+            r"^```python\n(.*?)^```$",
+            document.read_text(encoding="utf-8"),
+            re.MULTILINE | re.DOTALL,
+        )
+    )
+]
+REDIS_URL = os.environ.get("RATELIMITX_REDIS_URL")
 
 
-@pytest.mark.parametrize("source", BLOCKS, ids=range(len(BLOCKS)))
-def test_readme_block_runs(source):
+@pytest.mark.parametrize("source", BLOCKS)
+def test_documented_code_runs(source):
     if "ratelimitx.backends.redis" in source:
         pytest.importorskip("ratelimitx.backends.redis")
-    exec(compile(source, "README.md", "exec"), {"__name__": "__main__"})
+        if REDIS_URL:  # point the snippet at the server we were given
+            source = re.sub(r"redis://127\.0\.0\.1:6379/\d", REDIS_URL, source)
+    namespace = {"__name__": "__main__"}
+    exec(compile(source, "documentation", "exec"), namespace)
+    if "app" in namespace:  # defining an app proves little; send it a request
+        with TestClient(namespace["app"]) as client:
+            assert client.get("/", headers={"X-API-Key": "demo-key-1"}).status_code in (
+                200,
+                404,  # snippets that define no routes
+            )
 
 
 @pytest.mark.parametrize(

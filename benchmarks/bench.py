@@ -215,6 +215,112 @@ def memory_footprint(keys=1000, limit=100):
     return rows
 
 
+def scale(sizes=(10_000, 100_000, 500_000)):
+    """Memory held for many keys, and how long the cleanup sweep stalls a hit."""
+    rows = []
+    for algorithm in sorted(ALGORITHMS):
+        for count in sizes:
+            now = [1000.0]
+            names = [f"c{i}" for i in range(count)]
+
+            def fill():
+                limiter = RateLimiter(5, WINDOW, clock=lambda: now[0], algorithm=algorithm)
+                for name in names:
+                    limiter.hit(name)
+                return limiter
+
+            gc.collect()
+            tracemalloc.start()
+            limiter = fill()
+            used = tracemalloc.get_traced_memory()[0]
+            tracemalloc.stop()
+
+            # Timed separately: tracemalloc slows every allocation.
+            stalls = {"all idle": [], "none idle": []}
+            for _ in range(5):
+                for case, advance in (("all idle", 2 * WINDOW), ("none idle", WINDOW)):
+                    now[0] = 1000.0
+                    limiter = fill()
+                    if case == "none idle":
+                        now[0] += WINDOW / 2
+                        for name in names:
+                            limiter.hit(name)  # still live when the sweep runs
+                    now[0] = 1000.0 + advance
+                    before = perf()
+                    limiter.hit("trigger")
+                    stalls[case].append((perf() - before) / 1e6)
+            rows.append(
+                {
+                    "algorithm": algorithm,
+                    "keys": count,
+                    "total_MiB": round(used / 2**20, 1),
+                    "bytes_per_key": round(used / count),
+                    "sweep_all_idle_ms": round(statistics.median(stalls["all idle"]), 1),
+                    "sweep_none_idle_ms": round(statistics.median(stalls["none idle"]), 1),
+                }
+            )
+    return rows
+
+
+PROCESS_WORKER = """
+import sys, time
+from ratelimitx import RateLimiter
+from ratelimitx.backends.redis import RedisBackend
+
+url, prefix, algorithm, start_at, ops = sys.argv[1:]
+extra = {"burst": 10**7} if algorithm.endswith("bucket") else {}
+backend = RedisBackend.from_url(url, prefix=prefix, timeout=10)
+limiter = RateLimiter(10**7, 60, algorithm=algorithm, backend=backend, **extra)
+for _ in range(100):
+    limiter.hit("warmup")
+time.sleep(max(0, float(start_at) - time.time()))
+samples, started = [], time.time()
+for _ in range(int(ops)):
+    before = time.perf_counter_ns()
+    limiter.hit("shared")
+    samples.append(time.perf_counter_ns() - before)
+print(started, time.time(), *samples)
+"""
+
+
+def contention(url, prefix, ops, processes=(1, 4, 8)):
+    """Separate processes hammering one key on one Redis server."""
+    rows = []
+    for algorithm in sorted(ALGORITHMS):
+        for count in processes:
+            command = [sys.executable, "-c", PROCESS_WORKER, url,
+                       f"{prefix}:mp:{algorithm}:{count}", algorithm,
+                       str(time.time() + 3), str(ops)]
+            running = [
+                subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
+                for _ in range(count)
+            ]
+            starts, ends, samples = [], [], []
+            for process in running:
+                output = process.communicate(timeout=300)[0].split()
+                if process.returncode:
+                    raise RuntimeError("benchmark worker failed")
+                starts.append(float(output[0]))
+                ends.append(float(output[1]))
+                samples += map(int, output[2:])
+            rate = len(samples) / (max(ends) - min(starts))
+            stats = summarise([rate], samples)
+            del stats["ops_per_s_min"], stats["ops_per_s_max"]
+            rows.append({"algorithm": algorithm, "processes": count,
+                         "samples": len(samples), **stats})
+    return rows
+
+
+def ram_gib():
+    if sys.platform == "win32":
+        import ctypes
+
+        kib = ctypes.c_ulonglong()
+        ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kib))
+        return round(kib.value / 2**20, 1)
+    return round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
+
+
 def cpu_name():
     if sys.platform == "win32":
         import winreg
@@ -250,6 +356,10 @@ def environment(args):
         "os": platform.platform(),
         "cpu": cpu_name(),
         "logical_cpus": os.cpu_count(),
+        "ram_GiB": ram_gib(),
+        "power": args.power_note,
+        "latency_samples_per_row": "operations_per_pass (one timed pass)",
+        "warmup": "up to 2000 hits before each accept row; reject rows pre-spend every key",
         "operations_per_pass": {"memory": args.ops, "redis": args.redis_ops},
         "throughput_passes": args.repeats,
         "concurrency": args.threads,
@@ -271,11 +381,13 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--out", type=Path, default=Path("benchmark-results"))
+    parser.add_argument("--power-note", default="not recorded")
     args = parser.parse_args()
 
     report = {"environment": environment(args), "results": []}
     report["results"] += scenarios(args.ops, args.repeats, args.threads)
     report["memory_per_key"] = memory_footprint()
+    report["scale"] = scale()
 
     if args.redis_url:
         import redis
@@ -310,15 +422,25 @@ def main():
             lambda: RedisBackend.from_url(args.redis_url, **options()),
             lambda: AsyncRedisBackend.from_url(args.redis_url, **options()),
         )
+        report["contention"] = contention(args.redis_url, prefix, args.redis_ops)
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n")
     env = "\n".join(f"- **{k}**: {v}" for k, v in report["environment"].items())
+    sections = [
+        ("Decisions", "results"),
+        ("Python heap per key, limit fully used (in-memory)", "memory_per_key"),
+        ("Many keys, one hit each (in-memory)", "scale"),
+        ("Processes contending for one key (Redis)", "contention"),
+    ]
+    env = "\n".join(f"- **{k}**: {v}" for k, v in report["environment"].items())
+    body = "".join(
+        f"\n\n## {title}\n\n{table(report[name])}"
+        for title, name in sections
+        if name in report
+    )
     (args.out / "results.md").write_text(
-        f"# Benchmark results\n\n## Environment\n\n{env}\n\n"
-        f"## Decisions\n\n{table(report['results'])}\n\n"
-        f"## Python heap per key (in-memory)\n\n{table(report['memory_per_key'])}\n",
-        encoding="utf-8",
+        f"# Benchmark results\n\n## Environment\n\n{env}{body}\n", encoding="utf-8"
     )
     print((args.out / "results.md").read_text(encoding="utf-8"))
 

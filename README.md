@@ -45,6 +45,8 @@ pip install -e ".[prometheus]"    # Prometheus metrics
 pip install -e ".[dev]"           # everything above, uvicorn and test tools
 ```
 
+Upgrading from 0.1? See the [migration guide](docs/migration.md).
+
 ## Quick start
 
 ```python
@@ -405,6 +407,8 @@ unless `RATELIMITX_REDIS_URL` is set:
 RATELIMITX_REDIS_URL=redis://127.0.0.1:6379/1 python -m pytest -m redis
 ```
 
+Slow load tests are opt-in: `RATELIMITX_LOAD_TESTS=1 python -m pytest tests/load`.
+
 ## Benchmarks
 
 ```bash
@@ -422,7 +426,7 @@ src/ratelimitx/
   algorithms/      The four algorithms (in-memory form)
   backends/        Memory and Redis storage (Lua scripts for Redis)
   integrations/    FastAPI middleware, Prometheus observer
-tests/             unit, integration, redis, concurrency, compat
+tests/             unit, integration, redis, concurrency, compat, load
 benchmarks/, docs/, examples/
 ```
 
