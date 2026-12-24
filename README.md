@@ -294,7 +294,7 @@ ignored. A malformed entry stops the walk.
 
 Security notes:
 
-- Trusting a range that clients can connect from (for example `0.0.0.0/0`) lets
+- Trusting a range that clients can connect from (`0.0.0.0/0` is rejected) lets
   them choose their own key and evade the limit.
 - Your proxy must append to or overwrite `X-Forwarded-For`.
 - **Your ASGI server may rewrite the client address before RateLimitX sees it.**
@@ -379,11 +379,15 @@ not on the `add_middleware` line. Exceptions raised by `key_func` are not caught
   Redis backend to share them.
 - In-memory state is lost on restart. Redis state is only as durable as your
   Redis; see [Consistency](docs/redis.md#consistency).
-- In-memory use grows with the number of active clients (times `requests` for
-  the sliding window). Idle clients are removed by a sweep that runs at most
-  once per window, during a request; there is no cap on the number of clients.
-- One lock guards an in-memory backend, and the sweep visits every key while
-  holding it.
+- In-memory storage keeps at most 65,536 clients per limit. Beyond that the
+  least recently used one is forgotten, **which resets its quota**, so someone
+  who can create many keys can reset limits. Change the cap with
+  `backend=MemoryBackend(max_keys=...)` (`None` removes it).
+- Idle clients are reclaimed a few at a time during later requests, not all at
+  once. One lock guards an in-memory backend.
+- Keys longer than 1024 characters raise `ValueError`. The middleware hashes
+  keys longer than 256 characters first.
+- See [Security](docs/security.md).
 - Redis Cluster, Sentinel and Valkey have not been tested.
 - One limit per middleware; no per-route limits or request weighting.
 - Clients without an address (for example over a Unix socket) share one quota.
@@ -426,7 +430,7 @@ src/ratelimitx/
   algorithms/      The four algorithms (in-memory form)
   backends/        Memory and Redis storage (Lua scripts for Redis)
   integrations/    FastAPI middleware, Prometheus observer
-tests/             unit, integration, redis, concurrency, compat, load
+tests/             unit, integration, redis, security, concurrency, compat, load
 benchmarks/, docs/, examples/
 ```
 
@@ -435,7 +439,6 @@ benchmarks/, docs/, examples/
 Possible later work, none of it implemented:
 
 - Per-route limits and request costs
-- A cap on tracked clients
 - Queueing (shaping) leaky bucket
 - Testing against Redis Cluster, Sentinel and Valkey
 

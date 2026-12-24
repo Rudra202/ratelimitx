@@ -19,6 +19,9 @@ pip install -e ".[fastapi]"   # add ,redis or ,prometheus if you want them
 |---|---|
 | A `window` above 1e9 seconds now raises `ConfigurationError` | Use a shorter window |
 | `RateLimitResult` has a sixth field, `degraded` (default `False`) | Only matters if you unpack `dataclasses.astuple()` or compare field lists |
+| Keys must be `str` of at most 1024 characters (`TypeError` / `ValueError`) | Hash long keys |
+| In-memory storage keeps at most 65,536 keys per limit, evicting the least recently used | For more, `backend=MemoryBackend(max_keys=...)` |
+| `trusted_proxies` rejects `0.0.0.0/0`, `::/0` and IPv4-mapped forms | List your real proxy addresses |
 | `RateLimitMiddleware` answers `503` when storage fails | Only possible with a backend that can fail, such as Redis |
 
 Passing `clock=` together with `backend=` is an error; give the clock to

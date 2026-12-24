@@ -15,6 +15,11 @@
 ### Changed
 
 - A `window` longer than 1e9 seconds now raises `ConfigurationError`
+- In-memory storage is capped at 65,536 keys per limit and reclaims idle keys
+  incrementally
+- Keys must be strings of at most 1024 characters
+- `trusted_proxies` rejects ranges that trust everyone
+- Backend failure logging is throttled
 - `RateLimitResult.reset_after` is described as the time until `remaining` next
   increases; for the default sliding window the value is unchanged
 

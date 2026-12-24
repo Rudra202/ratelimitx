@@ -18,6 +18,7 @@ import pytest
 
 from ratelimitx import AsyncRateLimiter, RateLimiter
 from ratelimitx.algorithms import ALGORITHMS
+from ratelimitx.backends import MemoryBackend
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("RATELIMITX_LOAD_TESTS"),
@@ -55,7 +56,8 @@ def test_many_keys_are_bounded_and_cleaned_up(algorithm):
     gc.collect()
     tracemalloc.start()
     try:
-        limiter = RateLimiter(5, 60, clock=clock, algorithm=algorithm)
+        backend = MemoryBackend(clock, max_keys=None)
+        limiter = RateLimiter(5, 60, backend=backend, algorithm=algorithm)
         for index in range(MANY):
             limiter.hit(f"client-{index}")
         full = tracemalloc.get_traced_memory()[0]
@@ -64,12 +66,24 @@ def test_many_keys_are_bounded_and_cleaned_up(algorithm):
 
         clock.now += 120
         limiter.hit("after-idle")
+        # One call reclaims only a batch, so no request pays for all of them.
+        assert MANY - 1_000 < limiter.tracked_clients < MANY
+        for _ in range(MANY // 100):
+            limiter.hit("after-idle")
         assert limiter.tracked_clients == 1
         gc.collect()
         # The dict's own table may remain; per-key state must be gone.
         assert tracemalloc.get_traced_memory()[0] < full * 0.4
     finally:
         tracemalloc.stop()
+
+
+@pytest.mark.parametrize("algorithm", NAMES)
+def test_default_cap_bounds_a_flood_of_new_keys(algorithm):
+    limiter = RateLimiter(5, 60, clock=FakeClock(), algorithm=algorithm)
+    for index in range(MANY):
+        limiter.hit(f"client-{index}")
+    assert limiter.tracked_clients == 65_536
 
 
 @pytest.mark.parametrize("algorithm", NAMES)

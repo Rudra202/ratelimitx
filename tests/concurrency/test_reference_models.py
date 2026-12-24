@@ -148,7 +148,8 @@ def test_idle_keys_are_evicted(algorithm):
         limiter.hit(f"client-{index}")
     assert limiter.tracked_clients == 500
     clock.now += 40
-    limiter.hit("new")
+    for _ in range(4):  # each call reclaims a bounded batch of idle keys
+        limiter.hit("new")
     assert limiter.tracked_clients == 1
 
 

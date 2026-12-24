@@ -30,6 +30,7 @@ from pathlib import Path
 import ratelimitx
 from ratelimitx import AsyncRateLimiter, RateLimiter
 from ratelimitx.algorithms import ALGORITHMS
+from ratelimitx.backends import MemoryBackend
 
 WINDOW = 60  # long enough that nothing expires or refills much during a run
 UNLIMITED = 10_000_000  # a limit no run reaches: measures the accept path
@@ -216,7 +217,7 @@ def memory_footprint(keys=1000, limit=100):
 
 
 def scale(sizes=(10_000, 100_000, 500_000)):
-    """Memory held for many keys, and how long the cleanup sweep stalls a hit."""
+    """Memory held for many keys (cap off), and the first hit once all are idle."""
     rows = []
     for algorithm in sorted(ALGORITHMS):
         for count in sizes:
@@ -224,7 +225,10 @@ def scale(sizes=(10_000, 100_000, 500_000)):
             names = [f"c{i}" for i in range(count)]
 
             def fill():
-                limiter = RateLimiter(5, WINDOW, clock=lambda: now[0], algorithm=algorithm)
+                backend = MemoryBackend(lambda: now[0], max_keys=None)
+                limiter = RateLimiter(
+                    5, WINDOW, backend=backend, algorithm=algorithm
+                )
                 for name in names:
                     limiter.hit(name)
                 return limiter
@@ -236,27 +240,21 @@ def scale(sizes=(10_000, 100_000, 500_000)):
             tracemalloc.stop()
 
             # Timed separately: tracemalloc slows every allocation.
-            stalls = {"all idle": [], "none idle": []}
+            stalls = []
             for _ in range(5):
-                for case, advance in (("all idle", 2 * WINDOW), ("none idle", WINDOW)):
-                    now[0] = 1000.0
-                    limiter = fill()
-                    if case == "none idle":
-                        now[0] += WINDOW / 2
-                        for name in names:
-                            limiter.hit(name)  # still live when the sweep runs
-                    now[0] = 1000.0 + advance
-                    before = perf()
-                    limiter.hit("trigger")
-                    stalls[case].append((perf() - before) / 1e6)
+                now[0] = 1000.0
+                limiter = fill()
+                now[0] += 2 * WINDOW
+                before = perf()
+                limiter.hit("trigger")
+                stalls.append((perf() - before) / 1e6)
             rows.append(
                 {
                     "algorithm": algorithm,
                     "keys": count,
                     "total_MiB": round(used / 2**20, 1),
                     "bytes_per_key": round(used / count),
-                    "sweep_all_idle_ms": round(statistics.median(stalls["all idle"]), 1),
-                    "sweep_none_idle_ms": round(statistics.median(stalls["none idle"]), 1),
+                    "first_hit_after_idle_ms": round(statistics.median(stalls), 3),
                 }
             )
     return rows
