@@ -426,7 +426,6 @@ def main():
 
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / "results.json").write_text(json.dumps(report, indent=2) + "\n")
-    env = "\n".join(f"- **{k}**: {v}" for k, v in report["environment"].items())
     sections = [
         ("Decisions", "results"),
         ("Python heap per key, limit fully used (in-memory)", "memory_per_key"),
