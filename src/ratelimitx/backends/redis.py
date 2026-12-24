@@ -15,6 +15,7 @@ import warnings
 from importlib import resources
 from numbers import Real
 from typing import Any, Self
+from urllib.parse import parse_qs, urlsplit
 
 try:
     import redis
@@ -90,10 +91,43 @@ _BAD_URL = (
     "in the password"
 )
 
+# Query options accepted by from_url. redis-py passes any other name, and many
+# values, straight to the connection, where they fail on every request with
+# errors that bypass on_backend_error, or switch retries back on.
+_URL_OPTIONS = frozenset(
+    """client_name db decode_responses health_check_interval max_connections
+    password protocol socket_connect_timeout socket_keepalive socket_timeout
+    ssl_ca_certs ssl_ca_path ssl_cert_reqs ssl_certfile ssl_check_hostname
+    ssl_keyfile ssl_password timeout username""".split()
+)
 
-def _check_options(pool: Any) -> None:
-    """Fail now, not on every request, if the URL names an unknown option."""
-    pool.connection_class(**pool.connection_kwargs)  # does not connect
+
+def _check_url(url: str) -> None:
+    """Refuse a URL that redis-py would accept but misread."""
+    parts = urlsplit(url)
+    # An unencoded "/", "?" or "#" in a password ends the host part early, and
+    # the start of the password is then read as the host or port.
+    if parts.scheme == "unix":
+        split = bool(parts.netloc) and not parts.netloc.endswith("@")
+    else:
+        split = "@" in parts.path + parts.query + parts.fragment
+    if split or set(parse_qs(parts.query, keep_blank_values=True)) - _URL_OPTIONS:
+        raise ValueError(_BAD_URL)
+
+
+def _check_pool(pool: Any) -> None:
+    """Fail now, not on every request, if an option has an unusable value."""
+    options = pool.connection_kwargs
+    if pool.timeout is not None:
+        pool.timeout = float(pool.timeout)  # redis-py 5 leaves it a string
+    for seconds in (
+        pool.timeout,
+        options.get("socket_timeout"),
+        options.get("socket_connect_timeout"),
+    ):
+        if seconds is not None and not (math.isfinite(seconds) and seconds > 0):
+            raise ValueError(_BAD_URL)
+    pool.connection_class(**options)  # does not connect
 
 
 def _check_client(client: Any, wrong: tuple[type, ...]) -> None:
@@ -103,8 +137,13 @@ def _check_client(client: Any, wrong: tuple[type, ...]) -> None:
             "RedisBackend for sync and AsyncRedisBackend for asyncio clients"
         )
     pool = getattr(client, "connection_pool", None)
-    retry = getattr(pool, "connection_kwargs", {}).get("retry")
-    if retry is not None and getattr(retry, "_retries", 0) != 0:
+    options = getattr(pool, "connection_kwargs", {})
+    retry = options.get("retry")
+    # redis-py 5 also retries for these two options, without a retry object.
+    if (retry is not None and getattr(retry, "_retries", 0) != 0) or (
+        retry is None
+        and (options.get("retry_on_timeout") or options.get("retry_on_error"))
+    ):
         warnings.warn(
             "this Redis client retries commands: an outage can stall each "
             "request and a retried check can count twice. Pass "
@@ -195,7 +234,7 @@ class RedisBackend(_Scripts, Backend):
     """
 
     def __init__(self, client: redis.Redis, *, prefix: str = "ratelimitx") -> None:
-        _check_client(client, (redis.asyncio.Redis,))
+        _check_client(client, (redis.asyncio.Redis, redis.asyncio.RedisCluster))
         super().__init__(client, prefix)
 
     @classmethod
@@ -210,7 +249,8 @@ class RedisBackend(_Scripts, Backend):
         """Create a backend with its own connection pool.
 
         No connection is opened until the first :meth:`hit`. Options in the
-        URL query string override these arguments.
+        URL query string override these arguments; only connection options
+        such as ``socket_timeout``, ``db`` and ``ssl_ca_certs`` are accepted.
 
         Args:
             url: ``redis://``, ``rediss://`` (TLS) or ``unix://`` URL.
@@ -221,9 +261,10 @@ class RedisBackend(_Scripts, Backend):
         """
         options = _pool_options(timeout, max_connections, Retry(NoBackoff(), 0))
         try:
+            _check_url(url)
             pool = redis.BlockingConnectionPool.from_url(url, **options)
-            _check_options(pool)
-        except (TypeError, ValueError):
+            _check_pool(pool)
+        except Exception:  # redis-py raises many types for a bad option
             # `from None`: the parser's message can quote part of a password.
             raise ConfigurationError(_BAD_URL) from None
         backend = cls(redis.Redis(connection_pool=pool), prefix=prefix)
@@ -273,7 +314,7 @@ class AsyncRedisBackend(_Scripts, AsyncBackend):
     def __init__(
         self, client: redis.asyncio.Redis, *, prefix: str = "ratelimitx"
     ) -> None:
-        _check_client(client, (redis.Redis,))
+        _check_client(client, (redis.Redis, redis.RedisCluster))
         super().__init__(client, prefix)
 
     @classmethod
@@ -288,9 +329,10 @@ class AsyncRedisBackend(_Scripts, AsyncBackend):
         """Like :meth:`RedisBackend.from_url`."""
         options = _pool_options(timeout, max_connections, AsyncRetry(NoBackoff(), 0))
         try:
+            _check_url(url)
             pool = redis.asyncio.BlockingConnectionPool.from_url(url, **options)
-            _check_options(pool)
-        except (TypeError, ValueError):
+            _check_pool(pool)
+        except Exception:  # redis-py raises many types for a bad option
             # `from None`: the parser's message can quote part of a password.
             raise ConfigurationError(_BAD_URL) from None
         backend = cls(redis.asyncio.Redis(connection_pool=pool), prefix=prefix)

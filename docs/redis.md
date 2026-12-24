@@ -60,7 +60,12 @@ for `AsyncRedisBackend`:
 | `max_connections` | `50` | Pool size; further callers wait up to `timeout` |
 
 Options in the URL query string (such as `?socket_timeout=5`) override the
-arguments. `timeout` applies to each step, so a whole call can take longer.
+arguments. Only these are accepted: `client_name`, `db`, `decode_responses`,
+`health_check_interval`, `max_connections`, `password`, `protocol`,
+`socket_connect_timeout`, `socket_keepalive`, `socket_timeout`, `ssl_ca_certs`,
+`ssl_ca_path`, `ssl_cert_reqs`, `ssl_certfile`, `ssl_check_hostname`,
+`ssl_keyfile`, `ssl_password`, `timeout` and `username`. For anything else, pass
+your own client. Percent-encode `@ / ? #` in passwords. `timeout` applies to each step, so a whole call can take longer.
 Connections are opened on first use, so an unreachable server does not stop the
 application from starting.
 

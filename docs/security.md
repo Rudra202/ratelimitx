@@ -29,6 +29,12 @@ the fix. Tests are in `tests/security/`; open findings are strict xfails.
 | SEC-14 | Low | An unknown URL query option is accepted by `from_url`, then raises `TypeError` on every request, bypassing `on_backend_error`. | test | Fixed: rejected by `from_url` |
 | SEC-15 | Low | An asyncio client given to `RedisBackend` (or the reverse) is accepted and fails only on use. | test | Fixed |
 | SEC-16 | Medium | A client passed to the constructor keeps redis-py's retries (10 by default in 8.2.1). With the server unreachable, one decision using `redis.Redis(port=1)` took 49.6 s, against 1.0 s via `from_url`; in the middleware this ties up worker threads. A retried check can also count twice (not reproduced). The docstring says to disable retries. | test (accepted silently); timing measured once | Fixed: `UserWarning`; `from_url` disables retries |
+| SEC-17 | Low | Follow-up to SEC-13: if the text before an unencoded `/`, `#` or `?` in a password was numeric, the URL was accepted and that text and the username were read as port and host, which `BackendError` then quotes. | test | Fixed: such URLs are rejected |
+| SEC-18 | Low | Follow-up to SEC-14: known options with bad values (`retry`, `socket_type`, `timeout=-1` and others) still raised on every request, bypassing `on_backend_error`. Needs control of the URL. | test | Fixed: `from_url` accepts a list of options and checks their values |
+| SEC-19 | Low | Follow-up to SEC-15 and 16: a cluster client of the wrong kind was accepted, and with redis-py 5 `retry_on_timeout` retried without a warning. | test | Fixed |
+
+SEC-17 to 19 were found on 2026-12-24 while re-reviewing the fixes for SEC-13 to
+16, on redis-py 5.0.0 and 8.2.1. Their fixes have no second reviewer.
 
 ## Residual risks after the fixes
 
@@ -85,4 +91,6 @@ ratelimitx distribution marked as editable
 
 Re-run at `143078a` with the same result. This covers only the versions installed then (among them fastapi 0.168.4,
 starlette 1.11.2, redis 8.2.1, uvicorn 0.58.0). The minimum versions allowed by
-`pyproject.toml` were not audited.
+`pyproject.toml` were audited separately on 2026-12-24: the lowest allowed
+FastAPI (0.100.1) installs Starlette 0.27.0, which has known advisories. Run
+current FastAPI and Starlette releases in deployments.
