@@ -3,6 +3,8 @@
 import pytest
 import redis
 import redis.asyncio
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from ratelimitx import ConfigurationError, RateLimiter
 from ratelimitx.backends.redis import AsyncRedisBackend, RedisBackend
@@ -36,4 +38,5 @@ def test_wrong_kind_of_client_is_refused(backend, client):
 
 def test_retrying_client_is_not_accepted_silently():
     with pytest.warns(UserWarning):
-        RedisBackend(redis.Redis())
+        # Explicit: only newer redis-py releases retry by default.
+        RedisBackend(redis.Redis(retry=Retry(NoBackoff(), 3)))
