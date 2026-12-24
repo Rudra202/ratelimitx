@@ -26,6 +26,11 @@ _log = logging.getLogger("ratelimitx")
 MAX_WINDOW = 10**9
 """Longest accepted window in seconds (about 31 years)."""
 
+MAX_KEY_LENGTH = 1024
+"""Longest accepted key, in characters."""
+
+_LOG_INTERVAL = 10.0
+
 
 class _BaseLimiter:
     def __init__(
@@ -73,7 +78,15 @@ class _BaseLimiter:
             backend if backend is not None else MemoryBackend(clock or time.monotonic)
         )
         self._on_backend_error = on_backend_error
+        if observer is not None and not all(
+            callable(getattr(observer, name, None))
+            for name in ("on_decision", "on_backend_error")
+        ):
+            raise ConfigurationError(
+                "observer needs on_decision and on_backend_error methods"
+            )
         self._observer = observer
+        self._next_log = 0.0
         self._check_backend()
 
     def _check_backend(self) -> None:
@@ -106,11 +119,23 @@ class _BaseLimiter:
             raise RateLimitError("tracked_clients is only known for MemoryBackend")
         return len(self._backend)
 
+    @staticmethod
+    def _check_key(key: str) -> None:
+        if not isinstance(key, str):
+            raise TypeError(f"key must be a str, got {type(key).__name__}")
+        if len(key) > MAX_KEY_LENGTH:
+            raise ValueError(f"key is longer than {MAX_KEY_LENGTH} characters")
+
     def _fallback(self, error: BackendError) -> RateLimitResult:
         self._notify("on_backend_error", error)
         if self._on_backend_error == "raise":
             raise error
-        _log.warning("rate-limit backend failed; policy=%s", self._on_backend_error)
+        now = time.monotonic()
+        if now >= self._next_log:
+            self._next_log = now + _LOG_INTERVAL
+            _log.warning(
+                "rate-limit backend failed; policy=%s", self._on_backend_error
+            )
         allowed = self._on_backend_error == "allow"
         wait = 0.0 if allowed else 1.0
         return RateLimitResult(
@@ -155,6 +180,7 @@ class RateLimiter(_BaseLimiter):
 
     def hit(self, key: str) -> RateLimitResult:
         """Count one request for ``key`` if allowed, and report the outcome."""
+        self._check_key(key)
         start = time.perf_counter()
         try:
             result = self._backend.hit(key, self._algorithm)
@@ -190,6 +216,7 @@ class AsyncRateLimiter(_BaseLimiter):
 
     async def hit(self, key: str) -> RateLimitResult:
         """Count one request for ``key`` if allowed, and report the outcome."""
+        self._check_key(key)
         start = time.perf_counter()
         try:
             if isinstance(self._backend, AsyncBackend):

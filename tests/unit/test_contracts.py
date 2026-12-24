@@ -59,6 +59,9 @@ def test_failing_observer_does_not_break_requests():
         def on_decision(self, result, duration):
             raise RuntimeError
 
+        def on_backend_error(self, error):
+            raise RuntimeError
+
     assert RateLimiter(1, 1, observer=Bad()).hit("a").allowed
 
 

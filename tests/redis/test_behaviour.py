@@ -155,7 +155,7 @@ def test_async_concurrency_and_sync_share_a_quota(server, name):
                 *(backend.hit("a", algorithm) for _ in range(100))
             )
         finally:
-            await client.aclose()
+            await client.connection_pool.disconnect()
 
     assert sum(r.allowed for r in asyncio.run(run())) == 20
     assert not backend_for(server).hit("a", algorithm).allowed
@@ -172,7 +172,7 @@ def test_async_limiter_uses_the_backend(server):
             with pytest.raises(RateLimitExceeded):
                 await limiter.check("a")
         finally:
-            await client.aclose()
+            await client.connection_pool.disconnect()
 
     asyncio.run(run())
 

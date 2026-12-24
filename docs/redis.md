@@ -155,3 +155,9 @@ RATELIMITX_REDIS_URL=redis://127.0.0.1:6379/1 python -m pytest tests/redis
 
 In PowerShell, set `$env:RATELIMITX_REDIS_URL` first. Tests write only keys that
 start with `rlx-test-` and delete them afterwards.
+
+Latency and dropped-connection tests go through a local proxy, so they do not
+disturb the server. The restart and `SCRIPT FLUSH` test needs a server it may
+shut down: set `RATELIMITX_REDIS_SERVER` to the command that runs
+`redis-server` (for example `redis-server`), and the test starts its own on a
+free port. It is skipped otherwise.
