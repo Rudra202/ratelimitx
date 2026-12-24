@@ -1,20 +1,25 @@
 # RateLimitX
 
-A lightweight, in-memory, sliding-window rate limiter for Python, with FastAPI/Starlette middleware.
+Rate limiting for Python with four algorithms, in-memory or Redis storage, and
+FastAPI/Starlette middleware.
 
-> **Single process only.** Limits are held in memory. They are not shared across
-> workers or servers, and they reset on restart. See [Limitations](#limitations).
+> **The default storage is per process.** Without the [Redis backend](#redis),
+> limits are not shared across workers or servers, and they reset on restart.
 
 ## Features
 
-- Sliding-window log: never more than `requests` accepted requests in any `window` seconds
-- Thread-safe, with idle clients evicted automatically
-- No runtime dependencies for the core; FastAPI support is an optional extra
-- Pure ASGI middleware (streaming responses are not buffered)
-- `429` responses with `Retry-After` and `X-RateLimit-*` headers
+- [Sliding window](docs/algorithms.md) (default), fixed window, token bucket and
+  leaky bucket
+- In-memory storage, or Redis to share limits between processes and servers
+- Sync (`RateLimiter`) and async (`AsyncRateLimiter`) APIs
+- A choice of what happens when storage fails: raise, fail open or fail closed
+- No runtime dependencies for the core; FastAPI, Redis and Prometheus support
+  are optional extras
+- Pure ASGI middleware (streaming responses are not buffered) with `429`,
+  `Retry-After` and `X-RateLimit-*` headers
 - Per-client limits by IP or a custom key function, plus excluded paths
 - `X-Forwarded-For` ignored unless you name the proxies you trust
-- Fully type-annotated; injectable clock for deterministic tests
+- Type-annotated; injectable clock for deterministic tests
 
 ## Installation
 
@@ -34,9 +39,13 @@ pip install -e ".[fastapi]"
 Other options, run from the same directory:
 
 ```bash
-pip install -e .          # core only
-pip install -e ".[dev]"   # FastAPI, uvicorn and test tools
+pip install -e .                  # core only
+pip install -e ".[redis]"         # Redis backend
+pip install -e ".[prometheus]"    # Prometheus metrics
+pip install -e ".[dev]"           # everything above, uvicorn and test tools
 ```
+
+Upgrading from 0.1? See the [migration guide](docs/migration.md).
 
 ## Quick start
 
@@ -55,11 +64,12 @@ for attempt in range(1, 7):
 
 | Field | Meaning |
 |---|---|
-| `allowed` | Whether the request was accepted and counted |
-| `limit` | Configured maximum |
-| `remaining` | Requests still available now |
-| `reset_after` | Seconds until the oldest counted request expires |
+| `allowed` | Whether the request was accepted |
+| `limit` | Most requests a fresh key can make at once (`requests`, or the bucket capacity) |
+| `remaining` | Further requests that would be accepted right now |
+| `reset_after` | Seconds until `remaining` next increases |
 | `retry_after` | Seconds to wait before retrying (`0` if allowed) |
+| `degraded` | Storage failed and the [error policy](#when-storage-fails) decided |
 
 If you prefer exceptions, use `check`:
 
@@ -73,6 +83,113 @@ try:
 except RateLimitExceeded as exc:
     print(f"Retry in {exc.result.retry_after:.1f}s")
 ```
+
+## Choosing an algorithm
+
+```python
+from ratelimitx import RateLimiter
+
+sliding = RateLimiter(100, 60)  # the default
+fixed = RateLimiter(100, 60, algorithm="fixed_window")
+token = RateLimiter(100, 60, algorithm="token_bucket", burst=20)
+leaky = RateLimiter(100, 60, algorithm="leaky_bucket")  # burst defaults to 1
+```
+
+| `algorithm` | Accepts | State per key | Use it when |
+|---|---|---|---|
+| `sliding_window` | at most `requests` in any `window` | up to `requests` timestamps | the limit must be strict |
+| `fixed_window` | `requests` per window; up to 2x around a window's end | constant | a simple quota is enough |
+| `token_bucket` | a burst of `burst`, then a steady `requests / window` rate | constant | short bursts are fine, the average is what matters |
+| `leaky_bucket` | like token bucket, but `burst` defaults to 1 | constant | requests should be spaced out |
+
+See [Algorithms](docs/algorithms.md) for how each behaves.
+
+## Async use
+
+```python
+import asyncio
+
+from ratelimitx import AsyncRateLimiter
+
+
+async def main() -> None:
+    limiter = AsyncRateLimiter(requests=2, window=60)
+    for _ in range(3):
+        print((await limiter.hit("client-1")).allowed)  # True, True, False
+
+
+asyncio.run(main())
+```
+
+`AsyncRateLimiter` takes the same arguments and accepts the in-memory backend or
+an async one.
+
+## Redis
+
+To share limits between processes and servers:
+
+```python
+from ratelimitx import RateLimiter
+from ratelimitx.backends.redis import RedisBackend
+
+backend = RedisBackend.from_url("redis://127.0.0.1:6379/0", prefix="myapp")
+limiter = RateLimiter(requests=100, window=60, backend=backend)
+```
+
+Use `AsyncRateLimiter` with `AsyncRedisBackend` in async code. Configuration,
+what is stored and consistency guarantees are in
+[Redis backend](docs/redis.md).
+
+## When storage fails
+
+A backend that cannot decide raises `BackendError`. `on_backend_error` chooses
+what the limiter does with it:
+
+| `on_backend_error` | Limiter | Middleware |
+|---|---|---|
+| `"raise"` (default) | raises `BackendError` | `503` |
+| `"deny"` | rejects, `degraded=True` | `503` |
+| `"allow"` | **accepts without counting**, `degraded=True` | serves the request |
+
+```python
+from ratelimitx import RateLimiter
+from ratelimitx.backends.redis import RedisBackend
+
+limiter = RateLimiter(
+    100,
+    60,
+    backend=RedisBackend.from_url("redis://127.0.0.1:6379/0"),
+    on_backend_error="deny",
+)
+```
+
+`"allow"` removes rate limiting for as long as the backend is failing.
+
+## Metrics
+
+```python
+from prometheus_client import CollectorRegistry
+
+from ratelimitx import RateLimiter
+from ratelimitx.integrations.prometheus import PrometheusObserver
+
+registry = CollectorRegistry()  # omit to use the global registry
+limiter = RateLimiter(100, 60, observer=PrometheusObserver(registry))
+```
+
+| Metric | Meaning |
+|---|---|
+| `ratelimitx_decisions_total{outcome}` | `allowed`, `rejected` or `degraded` |
+| `ratelimitx_backend_errors_total` | Storage failures |
+| `ratelimitx_decision_latency_seconds` | Histogram of decision time |
+
+Create one observer per registry and namespace and share it between limiters.
+With `on_backend_error="raise"` no decision is made on a failure, so only the
+error counter moves. There are no per-client labels. See
+[`examples/prometheus_example.py`](examples/prometheus_example.py) for serving
+the metrics. Any object with `on_decision(result, duration)` and
+`on_backend_error(error)` can be an observer; its exceptions are logged and
+ignored.
 
 ## FastAPI integration
 
@@ -106,6 +223,10 @@ A complete example is in [`examples/fastapi_example.py`](examples/fastapi_exampl
 ```bash
 uvicorn examples.fastapi_example:app --no-proxy-headers
 ```
+
+`limiter` may be a `RateLimiter` or an `AsyncRateLimiter`. A synchronous limiter
+with a non-memory backend is run in a worker thread so it does not block the
+event loop.
 
 All non-excluded paths share **one quota per client**, including requests that
 end in 404 and CORS `OPTIONS` preflights. WebSocket connections are not limited.
@@ -173,7 +294,7 @@ ignored. A malformed entry stops the walk.
 
 Security notes:
 
-- Trusting a range that clients can connect from (for example `0.0.0.0/0`) lets
+- Trusting a range that clients can connect from (`0.0.0.0/0` is rejected) lets
   them choose their own key and evade the limit.
 - Your proxy must append to or overwrite `X-Forwarded-For`.
 - **Your ASGI server may rewrite the client address before RateLimitX sees it.**
@@ -186,19 +307,24 @@ Security notes:
 
 ## Configuration options
 
-`RateLimiter(requests, window, *, clock=time.monotonic)`
+`RateLimiter(requests, window, *, ...)` and `AsyncRateLimiter(...)`
 
-| Option | Meaning |
-|---|---|
-| `requests` | Maximum requests per key per window; positive integer |
-| `window` | Window length in seconds; positive, finite number |
-| `clock` | Monotonic time source, mainly for tests |
+| Option | Default | Meaning |
+|---|---|---|
+| `requests` | required | Requests per window; positive integer |
+| `window` | required | Seconds; positive, at most 1e9 |
+| `algorithm` | `"sliding_window"` | See [Choosing an algorithm](#choosing-an-algorithm) |
+| `burst` | per algorithm | Bucket capacity; bucket algorithms only |
+| `backend` | in-memory | Where state is kept |
+| `on_backend_error` | `"raise"` | See [When storage fails](#when-storage-fails) |
+| `observer` | none | Receives decisions and errors |
+| `clock` | `time.monotonic` | For tests; only without `backend` (otherwise pass it to `MemoryBackend`) |
 
 `RateLimitMiddleware` (passed through `app.add_middleware`)
 
 | Option | Default | Meaning |
 |---|---|---|
-| `limiter` | required | The `RateLimiter` holding quota and state |
+| `limiter` | required | A `RateLimiter` or `AsyncRateLimiter` |
 | `key_func` | client IP | `(Request) -> str`, sync or async |
 | `exclude_paths` | none | Exact paths to skip, without `root_path`; `/health` does not match `/health/` |
 | `trusted_proxies` | none | IPs or CIDR ranges allowed to set `X-Forwarded-For` |
@@ -212,8 +338,9 @@ Security notes:
 | `X-RateLimit-Reset` | all limited responses | **Seconds from now** (not a timestamp) until one more slot frees up, rounded up |
 | `Retry-After` | `429` only | Seconds to wait, rounded up, at least 1 |
 
-Because the window slides, `Reset` does not mean the whole quota returns then.
-Excluded paths get none of these headers.
+Except with `fixed_window`, `Reset` does not mean the whole quota returns then.
+Excluded paths and degraded decisions get none of these headers. A `503` from a
+storage failure carries `Retry-After: 1`.
 
 A rejected request receives:
 
@@ -236,8 +363,9 @@ lengthen the wait.
 | Exception | When |
 |---|---|
 | `RateLimitError` | Base class |
-| `ConfigurationError` (also a `ValueError`) | Invalid limiter or middleware settings |
-| `RateLimitExceeded` | `RateLimiter.check` rejects a request |
+| `ConfigurationError` (also a `ValueError`) | Invalid limiter, backend or middleware settings |
+| `BackendError` | Storage could not make a decision |
+| `RateLimitExceeded` | `check` rejects a request |
 | `TypeError` | A `key_func` returned something other than `str` |
 
 Starlette builds middleware lazily, so with `add_middleware` a
@@ -246,16 +374,21 @@ not on the `add_middleware` line. Exceptions raised by `key_func` are not caught
 
 ## Limitations
 
-- **In-memory and per process.** With `uvicorn --workers 4`, each worker keeps
-  its own count, so a client may get up to four times the limit. The same applies
-  across servers or containers.
-- State is lost on restart.
-- Memory grows with `active clients × requests`. Idle clients are removed by a
-  sweep that runs at most once per window, during a request; there is no cap on
-  the number of clients. Very large limits or many distinct keys use
-  correspondingly more memory.
-- One lock guards all keys, and the periodic sweep visits every key while
-  holding it. No performance benchmarks have been run.
+- **In-memory limits are per process.** With `uvicorn --workers 4`, each worker
+  keeps its own count, so a client may get up to four times the limit. Use the
+  Redis backend to share them.
+- In-memory state is lost on restart. Redis state is only as durable as your
+  Redis; see [Consistency](docs/redis.md#consistency).
+- In-memory storage keeps at most 65,536 clients per limit. Beyond that the
+  least recently used one is forgotten, **which resets its quota**, so someone
+  who can create many keys can reset limits. Change the cap with
+  `backend=MemoryBackend(max_keys=...)` (`None` removes it).
+- Idle clients are reclaimed a few at a time during later requests, not all at
+  once. One lock guards an in-memory backend.
+- Keys longer than 1024 characters raise `ValueError`. The middleware hashes
+  keys longer than 256 characters first.
+- See [Security](docs/security.md).
+- Redis Cluster, Sentinel and Valkey have not been tested.
 - One limit per middleware; no per-route limits or request weighting.
 - Clients without an address (for example over a Unix socket) share one quota.
 - Each IPv6 address is a separate client, so a caller who controls a whole prefix
@@ -271,28 +404,43 @@ pip install -e ".[dev]"
 python -m pytest
 ```
 
-Tests use an injected clock, so they do not wait for real windows to expire.
+Redis tests use fakeredis by default. Those needing a real server are skipped
+unless `RATELIMITX_REDIS_URL` is set:
+
+```bash
+RATELIMITX_REDIS_URL=redis://127.0.0.1:6379/1 python -m pytest -m redis
+```
+
+Slow load tests are opt-in: `RATELIMITX_LOAD_TESTS=1 python -m pytest tests/load`.
+
+## Benchmarks
+
+```bash
+pip install -e ".[dev]"
+python benchmarks/bench.py --redis-url redis://127.0.0.1:6379/2
+```
+
+Measured results and their conditions are in [Benchmarks](docs/benchmarks.md).
 
 ## Project layout
 
 ```text
 src/ratelimitx/
-  limiter.py                  RateLimiter (validation, public API)
-  algorithms/sliding_window.py  Storage and algorithm
-  integrations/fastapi.py     ASGI middleware
-  exceptions.py, types.py
-tests/unit, tests/integration
-examples/fastapi_example.py
+  limiter.py       RateLimiter, AsyncRateLimiter
+  algorithms/      The four algorithms (in-memory form)
+  backends/        Memory and Redis storage (Lua scripts for Redis)
+  integrations/    FastAPI middleware, Prometheus observer
+tests/             unit, integration, redis, security, concurrency, compat, load
+benchmarks/, docs/, examples/
 ```
 
 ## Future roadmap
 
 Possible later work, none of it implemented:
 
-- Pluggable storage, including Redis for limits shared between processes
 - Per-route limits and request costs
-- A sliding-window counter or token bucket for lower memory use
-- A cap on tracked clients
+- Queueing (shaping) leaky bucket
+- Testing against Redis Cluster, Sentinel and Valkey
 
 ## License
 
