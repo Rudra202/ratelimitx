@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import inspect
 import ipaddress
+import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable
 
 try:
+    from starlette.concurrency import run_in_threadpool
     from starlette.datastructures import MutableHeaders
     from starlette.requests import Request
     from starlette.responses import JSONResponse
@@ -19,9 +21,12 @@ except ImportError as exc:  # pragma: no cover - needs an env without Starlette
         'pip install -e ".[fastapi]"'
     ) from exc
 
-from ratelimitx.exceptions import ConfigurationError
-from ratelimitx.limiter import RateLimiter
+from ratelimitx.backends.memory import MemoryBackend
+from ratelimitx.exceptions import BackendError, ConfigurationError
+from ratelimitx.limiter import AsyncRateLimiter, RateLimiter
 from ratelimitx.types import RateLimitResult
+
+_log = logging.getLogger("ratelimitx")
 
 KeyFunc = Callable[[Request], "str | Awaitable[str]"]
 """Returns the rate-limit key for a request. May be sync or async."""
@@ -38,7 +43,9 @@ class RateLimitMiddleware:
 
     Args:
         app: The ASGI application to wrap.
-        limiter: The limiter that holds the quota and state.
+        limiter: A ``RateLimiter`` or ``AsyncRateLimiter``. A synchronous one
+            with a non-memory backend runs in a worker thread. A backend
+            failure answers 503 unless the limiter's policy is ``"allow"``.
         key_func: Maps a request to a client key. Defaults to the client IP.
         exclude_paths: Exact paths (without ``root_path``) that are not limited.
         trusted_proxies: IP addresses or CIDR ranges of reverse proxies whose
@@ -53,14 +60,16 @@ class RateLimitMiddleware:
     def __init__(
         self,
         app: ASGIApp,
-        limiter: RateLimiter,
+        limiter: RateLimiter | AsyncRateLimiter,
         *,
         key_func: KeyFunc | None = None,
         exclude_paths: Iterable[str] = (),
         trusted_proxies: Iterable[str] = (),
     ) -> None:
-        if not isinstance(limiter, RateLimiter):
-            raise ConfigurationError("limiter must be a RateLimiter instance")
+        if not isinstance(limiter, (RateLimiter, AsyncRateLimiter)):
+            raise ConfigurationError(
+                "limiter must be a RateLimiter or AsyncRateLimiter instance"
+            )
         if key_func is not None and not callable(key_func):
             raise ConfigurationError("key_func must be callable")
         if isinstance(exclude_paths, str) or isinstance(trusted_proxies, str):
@@ -102,7 +111,18 @@ class RateLimitMiddleware:
         if not isinstance(key, str):
             raise TypeError(f"key_func must return a str, got {type(key).__name__}")
 
-        result = self.limiter.hit(key)
+        try:
+            result = await self._hit(key)
+        except BackendError:
+            _log.exception("rate-limit backend failed")
+            await _unavailable()(scope, receive, send)
+            return
+
+        if result.degraded:
+            # No real counts, so no rate-limit headers.
+            app = self.app if result.allowed else _unavailable()
+            await app(scope, receive, send)
+            return
         headers = _rate_limit_headers(result)
 
         if not result.allowed:
@@ -122,6 +142,14 @@ class RateLimitMiddleware:
             await send(message)
 
         await self.app(scope, receive, send_with_headers)
+
+    async def _hit(self, key: str) -> RateLimitResult:
+        limiter = self.limiter
+        if isinstance(limiter, AsyncRateLimiter):
+            return await limiter.hit(key)
+        if isinstance(limiter.backend, MemoryBackend):
+            return limiter.hit(key)
+        return await run_in_threadpool(limiter.hit, key)
 
     def _is_excluded(self, scope: Scope) -> bool:
         path: str = scope["path"]
@@ -157,6 +185,14 @@ class RateLimitMiddleware:
 
     def _is_trusted(self, address: _Address) -> bool:
         return any(address in network for network in self.trusted_proxies)
+
+
+def _unavailable() -> JSONResponse:
+    return JSONResponse(
+        {"detail": "Rate limiter unavailable."},
+        status_code=503,
+        headers={"Retry-After": "1"},
+    )
 
 
 def _parse_ip(value: str) -> _Address | None:

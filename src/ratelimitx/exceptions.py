@@ -13,6 +13,10 @@ class ConfigurationError(RateLimitError, ValueError):
     """A limiter or middleware was configured with an invalid value."""
 
 
+class BackendError(RateLimitError):
+    """A storage backend could not make a decision."""
+
+
 class RateLimitExceeded(RateLimitError):
     """Raised by :meth:`ratelimitx.RateLimiter.check` when a key is over its limit."""
 
