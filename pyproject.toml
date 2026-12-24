@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ratelimitx"
+version = "0.1.0"
+description = "Lightweight in-memory sliding-window rate limiting with FastAPI integration."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Rudra Jha" }]
+keywords = ["rate-limiting", "fastapi", "asgi", "middleware", "sliding-window"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: FastAPI",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+fastapi = ["fastapi>=0.100"]
+dev = [
+    "fastapi>=0.100",
+    "httpx>=0.27",  # TestClient on older Starlette
+    "httpx2",  # TestClient on current Starlette
+    "pytest>=8",
+    "uvicorn>=0.23",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ratelimitx"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "examples", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config", "--import-mode=importlib"]
