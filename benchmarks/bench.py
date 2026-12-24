@@ -382,12 +382,14 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--out", type=Path, default=Path("benchmark-results"))
     parser.add_argument("--power-note", default="not recorded")
+    parser.add_argument("--skip-memory", action="store_true", help="Redis only")
     args = parser.parse_args()
 
     report = {"environment": environment(args), "results": []}
-    report["results"] += scenarios(args.ops, args.repeats, args.threads)
-    report["memory_per_key"] = memory_footprint()
-    report["scale"] = scale()
+    if not args.skip_memory:
+        report["results"] += scenarios(args.ops, args.repeats, args.threads)
+        report["memory_per_key"] = memory_footprint()
+        report["scale"] = scale()
 
     if args.redis_url:
         import redis
@@ -436,7 +438,7 @@ def main():
     body = "".join(
         f"\n\n## {title}\n\n{table(report[name])}"
         for title, name in sections
-        if name in report
+        if report.get(name)
     )
     (args.out / "results.md").write_text(
         f"# Benchmark results\n\n## Environment\n\n{env}{body}\n", encoding="utf-8"
