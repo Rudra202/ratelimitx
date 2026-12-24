@@ -1,6 +1,6 @@
 """The code in the README and ``examples/`` actually runs.
 
-Redis snippets run without a server (connections open on first use). With
+Without a server, snippets that call Redis are skipped. With
 ``RATELIMITX_REDIS_URL`` set they are pointed at it instead.
 """
 
@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+
+from ratelimitx import BackendError
 
 ROOT = Path(__file__).parents[2]
 DOCUMENTS = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
@@ -36,7 +38,12 @@ def test_documented_code_runs(source):
         if REDIS_URL:  # point the snippet at the server we were given
             source = re.sub(r"redis://127\.0\.0\.1:6379/\d", REDIS_URL, source)
     namespace = {"__name__": "__main__"}
-    exec(compile(source, "documentation", "exec"), namespace)
+    try:
+        exec(compile(source, "documentation", "exec"), namespace)
+    except BackendError:
+        if REDIS_URL:
+            raise
+        pytest.skip("this snippet calls Redis; set RATELIMITX_REDIS_URL")
     if "app" in namespace:  # defining an app proves little; send it a request
         with TestClient(namespace["app"]) as client:
             assert client.get("/", headers={"X-API-Key": "demo-key-1"}).status_code in (
