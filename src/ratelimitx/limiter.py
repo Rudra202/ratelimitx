@@ -23,6 +23,9 @@ ErrorPolicy = Literal["raise", "allow", "deny"]
 
 _log = logging.getLogger("ratelimitx")
 
+MAX_WINDOW = 10**9
+"""Longest accepted window in seconds (about 31 years)."""
+
 
 class _BaseLimiter:
     def __init__(
@@ -45,10 +48,11 @@ class _BaseLimiter:
             isinstance(window, bool)
             or not isinstance(window, Real)
             or not math.isfinite(window)
-            or window <= 0
+            or not 0 < window <= MAX_WINDOW
         ):
             raise ConfigurationError(
-                f"window must be a positive finite number of seconds, got {window!r}"
+                f"window must be a positive number of seconds up to {MAX_WINDOW}, "
+                f"got {window!r}"
             )
         if clock is not None and not callable(clock):
             raise ConfigurationError("clock must be callable")
@@ -70,6 +74,10 @@ class _BaseLimiter:
         )
         self._on_backend_error = on_backend_error
         self._observer = observer
+        self._check_backend()
+
+    def _check_backend(self) -> None:
+        raise NotImplementedError
 
     @property
     def requests(self) -> int:
@@ -139,8 +147,7 @@ class RateLimiter(_BaseLimiter):
         ConfigurationError: If an argument is invalid.
     """
 
-    def __init__(self, requests: int, window: float, **options: object) -> None:
-        super().__init__(requests, window, **options)  # type: ignore[arg-type]
+    def _check_backend(self) -> None:
         if not isinstance(self._backend, Backend):
             raise ConfigurationError(
                 "RateLimiter needs a synchronous Backend; use AsyncRateLimiter"
@@ -175,8 +182,7 @@ class AsyncRateLimiter(_BaseLimiter):
     :class:`~ratelimitx.backends.AsyncBackend` or the in-memory backend.
     """
 
-    def __init__(self, requests: int, window: float, **options: object) -> None:
-        super().__init__(requests, window, **options)  # type: ignore[arg-type]
+    def _check_backend(self) -> None:
         if not isinstance(self._backend, (AsyncBackend, MemoryBackend)):
             raise ConfigurationError(
                 "AsyncRateLimiter needs an AsyncBackend or MemoryBackend"

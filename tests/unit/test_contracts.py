@@ -81,6 +81,7 @@ def test_async_limiter():
         lambda: AsyncRateLimiter(1, 1, backend=BrokenBackend()),
         lambda: RateLimiter(1, 1, backend=MemoryBackend(), clock=lambda: 0.0),
         lambda: RateLimiter(1, 1, on_backend_error="ignore"),
+        lambda: RateLimiter(1, 1e300),
         lambda: RateLimiter(1, 1, algorithm="nope"),
         lambda: RateLimiter(1, 1, burst=2),
         lambda: RateLimiter(1, 1, algorithm="token_bucket", burst=0),
