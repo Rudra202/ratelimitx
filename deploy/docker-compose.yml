@@ -1,0 +1,55 @@
+name: ratelimitx
+
+x-app: &app
+  build: {context: .., dockerfile: deploy/Dockerfile}
+  image: ratelimitx-sample
+  environment:
+    REDIS_URL: redis://redis:6379/0
+    LIMIT: "10"
+    WINDOW: "20"
+    ALGORITHM: ${ALGORITHM:-sliding_window}
+    ON_BACKEND_ERROR: ${ON_BACKEND_ERROR:-raise}
+    DEMO_KEY_HEADER: X-Demo-Key
+  depends_on:
+    redis: {condition: service_healthy}
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+    interval: 2s
+    retries: 15
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      retries: 15
+  app1:
+    <<: *app
+    ports: ["127.0.0.1:18001:8000"]
+  app2:
+    <<: *app
+    ports: ["127.0.0.1:18002:8000"]
+  client:
+    image: python:3.12-slim
+    profiles: [test]
+    volumes: ["./smoke.py:/smoke.py:ro"]
+    entrypoint: ["python", "/smoke.py"]
+  suite:
+    image: python:${SUITE_PYTHON:-3.11}-slim
+    profiles: [test]
+    depends_on:
+      redis: {condition: service_healthy}
+    environment:
+      RATELIMITX_REDIS_URL: redis://redis:6379/1
+    volumes: ["..:/repo:ro"]
+    command:
+      - sh
+      - -c
+      - >-
+        mkdir /work && cd /repo &&
+        tar --exclude=./.venv --exclude=./.git --exclude=./.claude -cf - . | tar -xf - -C /work &&
+        cd /work &&
+        pip install -q --root-user-action=ignore -e '.[dev]' && python --version &&
+        python -m pytest -q -p no:cacheprovider
